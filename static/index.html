@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本地复制模拟 · 主库/从库/标记路由</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div>
+      <h1>本地复制模拟 · 一主两从</h1>
+      <div class="sub">写提交返回 <code>e{任期}@{LSN}</code> 标记；读按标记路由，滞后则等待 / 主库回退 / 明确失败</div>
+    </div>
+    <div class="term-pills" aria-live="polite">
+      <span class="pill">任期 <span id="pill-epoch">e1</span></span>
+      <span class="pill">主库 <span id="pill-primary">p</span></span>
+      <span class="pill" id="pill-clock">时钟 运行中</span>
+      <span class="pill">虚拟时间 <span id="pill-now">0</span></span>
+    </div>
+    <div class="btns">
+      <button id="btn-clock" title="冻结/恢复复制推进，便于观察">暂停时钟</button>
+      <button id="btn-reset" class="danger">重置集群</button>
+    </div>
+  </header>
+
+  <section class="kpis" aria-label="读路由结果">
+    <div class="tile">
+      <div class="label"><span class="dot good"></span>从库命中</div>
+      <div class="value" id="kpi-served">0</div>
+      <div class="meta" id="kpi-served-meta">replica-served reads</div>
+    </div>
+    <div class="tile">
+      <div class="label"><span class="dot warning"></span>主库回退</div>
+      <div class="value" id="kpi-fallback">0</div>
+      <div class="meta" id="kpi-fallback-meta">quota 0/0</div>
+    </div>
+    <div class="tile">
+      <div class="label"><span class="dot critical"></span>明确失败</div>
+      <div class="value" id="kpi-rejected">0</div>
+      <div class="meta" id="kpi-rejected-meta">stale-term · wait cap · backpressure</div>
+    </div>
+    <div class="tile">
+      <div class="label"><span class="dot series-1"></span>读等待</div>
+      <div class="value" id="kpi-wait">0<small style="font-size:15px;color:var(--muted)">ms</small></div>
+      <div class="meta" id="kpi-wait-meta">avg · max 0ms · budget 0ms</div>
+    </div>
+  </section>
+
+  <section class="card outcomes" aria-label="读结果构成">
+    <h2>读结果构成 <span class="hint">每次读决策恰好落入一种结局</span></h2>
+    <div class="outcome-bar" id="outcome-bar" role="img" aria-label=""></div>
+    <div class="outcome-legend">
+      <span class="item"><span class="dot good"></span>从库命中（e{任期}@LSN 已到达）</span>
+      <span class="item"><span class="dot warning"></span>主库回退（在额度内，带队列上限）</span>
+      <span class="item"><span class="dot critical"></span>明确失败（不排队、不假装成功）</span>
+    </div>
+    <div class="hint" style="color:var(--muted);font-size:12px;margin-top:8px" id="outcome-note"></div>
+  </section>
+
+  <section class="controls" aria-label="读写与负载控制">
+    <div class="field">
+      <label for="in-marker">进度标记</label>
+      <input id="in-marker" class="marker mono" type="text" placeholder="写后自动填入 e1@1" spellcheck="false">
+    </div>
+    <div class="btns">
+      <button id="btn-write" class="primary" title="提交一次最终一致的写，返回新标记">写 (+1)</button>
+      <button id="btn-write-strong" title="写后最多等 150ms 一个从库确认">强写</button>
+      <button id="btn-write-burst" title="连续追加 25 条">连写 ×25</button>
+    </div>
+    <div class="field">
+      <label for="in-budget">等待额度 ms</label>
+      <input id="in-budget" class="mono" type="number" min="0" max="2000" step="10" placeholder="240">
+    </div>
+    <div class="btns">
+      <button id="btn-read" title="按上面标记读；标记空则无标记读">按标记读</button>
+    </div>
+    <div class="field">
+      <label for="in-surge">读流量 ×</label>
+      <input id="in-surge" class="narrow mono" type="number" min="1" max="200" value="20">
+    </div>
+    <div class="field">
+      <label for="in-stale-marker">旧任期标记</label>
+      <input id="in-stale-marker" class="marker mono" type="text" placeholder="(无)" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="in-stale-pct">残留读 %</label>
+      <input id="in-stale-pct" class="narrow mono" type="number" min="0" max="100" value="20">
+    </div>
+    <div class="btns">
+      <button id="btn-surge" title="按同一标记突发读，可混入旧任期读">读暴涨</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="btns">
+      <button id="btn-failover" class="danger" title="提升最同步的从库为新主，旧主退位">主库切换</button>
+      <button id="btn-rejoin" class="small" title="让退位的旧主重新以从库身份全量同步">旧主重新入列</button>
+    </div>
+  </section>
+
+  <section class="nodes" id="nodes" aria-label="节点状态"></section>
+
+  <section class="card" aria-label="等待与回退额度">
+    <h2>额度与排队 <span class="hint">读放大时，这两道闸决定回退还是明确失败</span></h2>
+    <div class="meters">
+      <div class="meter-block">
+        <div class="meter-head">
+          <span>主库回退配额</span>
+          <span class="num"><span id="quota-used">0</span><small>/<span id="quota-limit">0</span> 次 · 最近 <span id="quota-window">30</span> 次读决策</small></span>
+        </div>
+        <div class="meter" id="quota-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <i id="quota-fill" style="width:0%"></i>
+        </div>
+        <div class="meter-foot" id="quota-foot">配额满后，读不再改道主库，而是明确失败并给出原因。</div>
+      </div>
+      <div class="meter-block">
+        <div class="meter-head">
+          <span>读等待（均值 / 上限）</span>
+          <span class="num"><span id="wait-avg">0</span><small>ms · max <span id="wait-max">0</span>ms · cap <span id="wait-cap">240</span>ms</small></span>
+        </div>
+        <div class="meter" id="wait-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <i id="wait-fill" style="width:0%"></i>
+        </div>
+        <div class="meter-foot" id="wait-foot">每次读最多等这么久；到期由回退额度与主库排队上限接管。</div>
+      </div>
+      <div class="meter-block" style="grid-column:1/-1">
+        <div class="meter-head">
+          <span>主库排队通道（<span id="lane-count">2</span> 条，单次服务 <span id="service-ms">12</span>ms）</span>
+          <span class="num"><small>队列等待上限 <span id="queue-cap">60</span>ms</small></span>
+        </div>
+        <div class="lanes" id="lanes" aria-label="主库通道占用"></div>
+        <div class="meter-foot" id="queue-foot">通道排队超过上限时，回退读直接失败（PRIMARY_BACKPRESSURE），避免读风暴全压主库。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" aria-label="从库滞后">
+    <h2>从库滞后 <span class="hint" id="lag-hint">同一任期内的已应用位点落后主库的 LSN 数</span>
+      <button class="toolbtn" id="btn-lag-table" aria-pressed="false">表格视图</button>
+    </h2>
+    <div class="legend">
+      <span class="item"><span class="key series-1"></span><span class="dot series-1" style="width:6px;height:6px"></span>r1 滞后 (LSN)</span>
+      <span class="item"><span class="key series-2"></span><span class="dot series-2" style="width:6px;height:6px"></span>r2 滞后 (LSN)</span>
+    </div>
+    <div class="chart-host" id="lag-host">
+      <svg id="lag-svg" role="img" aria-label="r1 与 r2 相对主库的滞后随虚拟时间变化"></svg>
+      <div class="tooltip" id="lag-tip"></div>
+    </div>
+    <div class="tableview" id="lag-table"></div>
+    <div class="hint" style="color:var(--muted);font-size:12px;margin-top:8px">位点跨任期无意义：切换后 LSN 从 0 重新计数，旧任期标记会被直接拒绝，而不是被拿来“追平”。</div>
+  </section>
+
+  <section class="card" aria-label="路由决策日志">
+    <h2>路由决策日志 <span class="hint">每条请求的去向与原因</span></h2>
+    <div class="log-controls">
+      <div class="chips" role="group" aria-label="筛选日志">
+        <button class="chip" data-filter="all" aria-pressed="true">全部</button>
+        <button class="chip" data-filter="served" aria-pressed="false">从库命中</button>
+        <button class="chip" data-filter="fallback" aria-pressed="false">主库回退</button>
+        <button class="chip" data-filter="rejected" aria-pressed="false">明确失败</button>
+        <button class="chip" data-filter="write" aria-pressed="false">写</button>
+        <button class="chip" data-filter="event" aria-pressed="false">事件</button>
+      </div>
+      <span class="count" id="log-count"></span>
+    </div>
+    <div class="log" id="log"></div>
+  </section>
+
+  <section class="card" aria-label="故障注入用例">
+    <h2>用例：主库切换 + 读流量暴涨 <span class="hint">一次运行同时触发切换与读暴涨</span></h2>
+    <div class="scenario-form">
+      <div class="field">
+        <label for="sc-reads">读次数</label>
+        <input id="sc-reads" class="narrow mono" type="number" min="20" max="300" value="120">
+      </div>
+      <div class="field">
+        <label for="sc-stale">旧任期读 %</label>
+        <input id="sc-stale" class="narrow mono" type="number" min="0" max="100" value="20">
+      </div>
+      <div class="field">
+        <label for="sc-nomarker">无标记读 %</label>
+        <input id="sc-nomarker" class="narrow mono" type="number" min="0" max="100" value="20">
+      </div>
+      <button id="btn-scenario" class="primary">运行用例</button>
+    </div>
+    <div class="scenario-result" id="scenario-result">
+      <div class="scenario-head">
+        <span class="verdict" id="sc-verdict"></span>
+        <span class="summary" id="sc-summary"></span>
+      </div>
+      <ol class="checks" id="sc-checks"></ol>
+      <div class="scenario-note" id="sc-note"></div>
+    </div>
+  </section>
+
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
